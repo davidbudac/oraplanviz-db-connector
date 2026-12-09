@@ -68,7 +68,7 @@ connector to your database.
 
    ```text
    ========================================================================
-    oraplanviz-agent v0.2.1
+    oraplanviz-agent v0.3.0
    ========================================================================
     Listening on:      http://127.0.0.1:8521
     Bearer token:      kQ3v0m2Zr8bYx1d9WnT5uLfH7sJcPq4A
@@ -97,8 +97,9 @@ connector to your database.
    and password. This step is skipped if you started the connector with
    `--dsn` and `--user`.
 7. **Step 4, Pick a statement.** Choose from the **Recent statements** tab
-   (cursor cache or SQL Monitor) or the **By SQL ID** tab (source: cursor,
-   monitor, or AWR). Leave **Attach DB metadata** checked to also pull table,
+   (cursor cache or SQL Monitor: the 50 most recently active statements that
+   have a plan, without the connector's own queries) or the **By SQL ID** tab
+   (source: cursor, monitor, or AWR). Leave **Attach DB metadata** checked to also pull table,
    index and column statistics. The plan renders in the app.
 
 An optional, collapsed **Test connection for AI scripts** section opens a
@@ -176,6 +177,8 @@ Useful flags:
 --user USER             Oracle username to connect with on startup (you will
                          be prompted for the password; it is never accepted
                          as a command-line argument).
+-v, --verbose           Also log every HTTP request. The test connection's
+                         statement log is always printed.
 ```
 
 Example, connecting on startup and allowing a self-hosted app origin:
@@ -215,6 +218,11 @@ You can also connect after startup from the app's Connect panel (step 3,
 - **Credentials are held in agent process memory only** — never written to
   disk, never logged. They are lost when the agent process exits or you call
   `/api/disconnect`.
+- **Sessions say who they are.** The plan-reading session sets
+  `MODULE = 'oraplanviz-agent'` and the test connection
+  `'oraplanviz-agent test'`, so a DBA can spot them in `V$SESSION`. The
+  recent-statement lists use the same tag to leave the connector's own
+  queries out.
 - **Script execution is opt-in and segregated.** The agent only runs SQL you
   send to `/api/test/*`, and only on the separate test connection you opened
   yourself (see [The test connection](#the-test-connection-apitest)). Give that
@@ -231,7 +239,7 @@ You can also connect after startup from the app's Connect panel (step 3,
 | `ORA-12514`, `ORA-12541`, `DPY-6005` | The DSN is wrong (host, port or service name), or the listener is down. | Use `host:1521/service_name`, not an SID. List the real service names with `lsnrctl status` on the database host. For a PDB use the PDB's own service, not the CDB's. |
 | Safari blocks the request from an `https://` page | Safari has no mixed-content exception for `http://127.0.0.1`. | Use Chrome or Firefox, or run the app's local dev server (`npm run dev`, `http://localhost`). |
 | "Plan loaded without DB metadata" | The metadata gather could not read the catalog views. The plan itself still loads. | `GRANT SELECT_CATALOG_ROLE TO <user>;` and load again. See [Minimal DB grants](#minimal-db-grants). |
-| Recent statements list is empty | The statement aged out of the cursor cache, or nothing has run recently. | Run the statement again, or use the **By SQL ID** tab with the AWR source (Diagnostics Pack). |
+| Your statement is not in **Recent statements** | The list holds the 50 most recently active statements; on a busy database yours may have dropped off, or it aged out of the cursor cache. PL/SQL blocks are not listed (they have no plan). | Run it again and press **Refresh**, or use the **By SQL ID** tab; for a statement that aged out, the AWR source (Diagnostics Pack). |
 | SQL Monitor or AWR source returns an error | Missing pack licence or missing grants. | See [Licensing note](#licensing-note); the `cursor` source is always free. |
 
 ## Licensing note
@@ -286,9 +294,9 @@ an `Authorization: Bearer <token>` header.
 | GET    | `/api/health`       | `{ version, connected, oracleVersion, testConnected }` — no auth required. |
 | POST   | `/api/connect`      | Body `{ dsn, user, password }` → `{ ok, oracleVersion }`. |
 | POST   | `/api/disconnect`   | → `{ ok: true }`. |
-| GET    | `/api/sql/recent`   | Query `?source=cursor|monitor` → `{ items: [...] }`. |
+| GET    | `/api/sql/recent`   | Query `?source=cursor|monitor` → `{ items: [...] }`: the 50 most recently active statements that have a plan (one row per child cursor, or per SQL Monitor execution). Left out: the connector's own sessions, SQL run inside Oracle-supplied packages (cursor list, when `DBA_OBJECTS` is readable), and PX server rows (monitor list). |
 | GET    | `/api/plan`         | Query `?sqlId=&source=cursor|monitor|awr&childNumber=&sqlExecId=` → `{ source, text }` (raw plan text — the app auto-detects the format). |
-| GET    | `/api/metadata`     | Query `?sqlId=[&planHash=]` → `{ bundle }` — an `ora-plan-metadata` v4 JSON bundle: object/column/index statistics, constraints, DDL and optimizer environment for the objects referenced by the SQL_ID, plus the statement's AWR history and child cursors. |
+| GET    | `/api/metadata`     | Query `?sqlId=[&planHash=]` → `{ bundle }` — an `ora-plan-metadata` v4 JSON bundle: object/column/index statistics and histograms, constraints, DDL and optimizer environment for the objects referenced by the SQL_ID, plus the statement's AWR history and child cursors. |
 | POST   | `/api/test/connect` | Body `{ dsn, user, password }` → `{ ok, oracleVersion }` — opens the **separate test connection** (see below). |
 | POST   | `/api/test/exec`    | Body `{ script }` → `{ ok, output, errors[] }` — runs a user-approved script on the test connection. |
 | POST   | `/api/test/explain` | Body `{ sql }` → `{ dbmsXplanText }` — `EXPLAIN PLAN` + `DBMS_XPLAN.DISPLAY` on the test connection. |
@@ -383,14 +391,16 @@ ORAPLANVIZ_E2E_PASSWORD=... \
 python3 -m pytest -q tests/test_e2e_live.py
 ```
 
-It creates and drops its own `OPV_E2E_*` scratch table, so use a schema you
-don't mind writing to.
+It creates and drops its own `OPV_E2E_*` scratch tables, so use a schema you
+don't mind writing to. With a read-only user (just `SELECT_CATALOG_ROLE`) the
+two tests that need `CREATE TABLE` skip and the rest pass.
 
 Tests run without the real `oracledb` driver installed — `db.py` imports it
 lazily and the test suite monkeypatches a fake driver in its place.
 
 The `oraplanviz_agent/gather_plan_metadata.sql` template is vendored verbatim
-from `ora_explain_plan_viz/scripts/gather_plan_metadata.sql`; when the
-upstream script changes, re-copy it here (the transformation in
-`metadata.py` adapts it at runtime and its tests will fail loudly if the
-template's structure drifts).
+from [`ora-explain-plan-viz/scripts/gather_plan_metadata.sql`](https://github.com/davidbudac/ora-explain-plan-viz/blob/main/scripts/gather_plan_metadata.sql)
+on `main`; when the upstream script changes, re-copy it here and bump the
+bundle version `tests/test_metadata.py` and `tests/test_e2e_live.py` expect
+(the transformation in `metadata.py` adapts it at runtime and its tests fail
+loudly if the template's structure drifts).

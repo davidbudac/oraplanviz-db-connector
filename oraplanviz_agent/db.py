@@ -63,8 +63,25 @@ class DbError(Exception):
         self.status_code = status_code
 
 
-_RECENT_SQL_QUERIES = {
-    "cursor": """
+#: MODULE the connector's read-only session reports in V$SESSION, V$SQL and
+#: V$SQL_MONITOR, and the separate test connection's. The recent-statement
+#: lists leave out everything tagged with either, so the connector's own work
+#: (the metadata gather runs dozens of queries, several of them parallel and
+#: therefore auto-monitored) never crowds out the user's statements.
+AGENT_MODULE = "oraplanviz-agent"
+TEST_MODULE = "oraplanviz-agent test"
+_OWN_MODULES_LIKE = "oraplanviz-agent%"
+
+# Both lists only offer statements that have a plan to show: PL/SQL blocks
+# (plan hash 0) would load as an empty report. V$SQL.MODULE is the module of
+# the session that parsed the cursor first, so the cursor list also drops SQL
+# that Oracle's own packages run (DBMS_XPLAN, DBMS_STATS, ...): whoever parsed
+# it first, every plan the connector fetches would otherwise move it to the top.
+_ORACLE_PROGRAM_FILTER = """
+          AND (program_id = 0 OR program_id NOT IN (
+                SELECT object_id FROM dba_objects WHERE oracle_maintained = 'Y'))"""
+
+_RECENT_CURSOR_SQL = """
         SELECT
             sql_id,
             child_number,
@@ -74,11 +91,20 @@ _RECENT_SQL_QUERIES = {
             executions,
             last_active_time
         FROM v$sql
-        WHERE sql_text NOT LIKE '%v$sql%'
+        WHERE plan_hash_value <> 0
           AND parsing_schema_name NOT IN ('SYS')
+          AND (module IS NULL OR module NOT LIKE :own_modules)
+          AND sql_text NOT LIKE '%v$sql%'{program_filter}
         ORDER BY last_active_time DESC
         FETCH FIRST 50 ROWS ONLY
-    """,
+"""
+
+_RECENT_SQL_QUERIES = {
+    "cursor": _RECENT_CURSOR_SQL.format(program_filter=_ORACLE_PROGRAM_FILTER),
+    # Without DBA_OBJECTS (narrow grants, or before 12c's ORACLE_MAINTAINED).
+    "cursor_basic": _RECENT_CURSOR_SQL.format(program_filter=""),
+    # One row per execution: PX servers get rows of their own (with no SQL
+    # text) and only the query coordinator's has px_qcsid NULL.
     "monitor": """
         SELECT
             key,
@@ -90,6 +116,9 @@ _RECENT_SQL_QUERIES = {
             ROUND(elapsed_time / 1e6, 2) AS elapsed_sec,
             sql_exec_start
         FROM v$sql_monitor
+        WHERE px_qcsid IS NULL
+          AND sql_plan_hash_value <> 0
+          AND (module IS NULL OR module NOT LIKE :own_modules)
         ORDER BY sql_exec_start DESC
         FETCH FIRST 50 ROWS ONLY
     """,
@@ -119,6 +148,8 @@ class BaseDb:
 
     #: Message + status used when an endpoint is called with no connection open.
     _NOT_CONNECTED = ("Not connected to a database", 409)
+    #: Reported as the session's MODULE (see AGENT_MODULE).
+    _MODULE = AGENT_MODULE
 
     def __init__(self):
         self._connection = None
@@ -140,6 +171,12 @@ class BaseDb:
             raise DbError(f"Failed to connect: {exc}", 502) from exc
 
         self._connection = connection
+        try:
+            # Sent with the next round trip; tags every cursor this session
+            # parses and every execution SQL Monitor records.
+            connection.module = self._MODULE
+        except Exception:  # noqa: BLE001 - tagging is best-effort
+            pass
         try:
             self._oracle_version = connection.version
         except Exception:  # noqa: BLE001 - version is best-effort
@@ -167,21 +204,44 @@ class Db(BaseDb):
     fixed query with bind variables.
     """
 
+    def __init__(self):
+        super().__init__()
+        # Whether the cursor list may use DBA_OBJECTS; learned on first use.
+        self._program_filter_ok = True
+
+    def connect(self, dsn: str, user: str, password: str) -> None:
+        super().connect(dsn, user, password)
+        self._program_filter_ok = True
+
+    @staticmethod
+    def _query(connection, sql: str):
+        cursor = connection.cursor()
+        try:
+            cursor.execute(sql, own_modules=_OWN_MODULES_LIKE)
+            columns = [d[0].lower() for d in cursor.description]
+            return columns, cursor.fetchall()
+        finally:
+            cursor.close()
+
     def recent_sql(self, source: str) -> List[Dict[str, Any]]:
         if source not in ("cursor", "monitor"):
             raise DbError(f"Invalid source for recent_sql: {source}", 400)
 
         connection = self._require_connection()
-        query = _RECENT_SQL_QUERIES[source]
+        query_key = source
+        if source == "cursor" and not self._program_filter_ok:
+            query_key = "cursor_basic"
 
         try:
-            cursor = connection.cursor()
             try:
-                cursor.execute(query)
-                columns = [d[0].lower() for d in cursor.description]
-                rows = cursor.fetchall()
-            finally:
-                cursor.close()
+                columns, rows = self._query(connection, _RECENT_SQL_QUERIES[query_key])
+            except Exception:  # noqa: BLE001 - retried below when it can be
+                if query_key != "cursor":
+                    raise
+                # No DBA_OBJECTS: list without that filter from now on.
+                logger.info("recent SQL: DBA_OBJECTS not readable, listing without the Oracle-package filter")
+                self._program_filter_ok = False
+                columns, rows = self._query(connection, _RECENT_SQL_QUERIES["cursor_basic"])
         except DbError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -347,6 +407,7 @@ class TestDb(BaseDb):
     """
 
     _NOT_CONNECTED = ("test connection not open", 409)
+    _MODULE = TEST_MODULE
 
     #: The name collides with pytest's `Test*` collection convention; this
     #: tells pytest the class is production code, not a test case.
