@@ -288,7 +288,7 @@ an `Authorization: Bearer <token>` header.
 | POST   | `/api/disconnect`   | → `{ ok: true }`. |
 | GET    | `/api/sql/recent`   | Query `?source=cursor|monitor` → `{ items: [...] }`. |
 | GET    | `/api/plan`         | Query `?sqlId=&source=cursor|monitor|awr&childNumber=&sqlExecId=` → `{ source, text }` (raw plan text — the app auto-detects the format). |
-| GET    | `/api/metadata`     | Query `?sqlId=[&planHash=]` → `{ bundle }` — an `ora-plan-metadata` v2 JSON bundle (object/column/index statistics, constraints, DDL, optimizer environment) for the objects referenced by the SQL_ID. |
+| GET    | `/api/metadata`     | Query `?sqlId=[&planHash=]` → `{ bundle }` — an `ora-plan-metadata` v4 JSON bundle: object/column/index statistics, constraints, DDL and optimizer environment for the objects referenced by the SQL_ID, plus the statement's AWR history and child cursors. |
 | POST   | `/api/test/connect` | Body `{ dsn, user, password }` → `{ ok, oracleVersion }` — opens the **separate test connection** (see below). |
 | POST   | `/api/test/exec`    | Body `{ script }` → `{ ok, output, errors[] }` — runs a user-approved script on the test connection. |
 | POST   | `/api/test/explain` | Body `{ sql }` → `{ dbmsXplanText }` — `EXPLAIN PLAN` + `DBMS_XPLAN.DISPLAY` on the test connection. |
@@ -307,6 +307,14 @@ privileges degrade to entries in the bundle's `coverage_warnings` array
 instead of failing the request. For full coverage (DDL of other schemas'
 objects, segment sizes, SQL plan baselines/profiles/directives) connect as a
 user with `SELECT_CATALOG_ROLE`.
+
+The bundle also carries the statement itself, which the visualizer shows in
+its **Diagnostics** tab: the AWR history per snapshot and plan
+(`DBA_HIST_SQLSTAT`, Diagnostics Pack; left out when
+`control_management_pack_access` excludes it) and the child cursors with the
+reasons they were not shared and their bind values (`GV$SQL`, falling back to
+`V$SQL` of the connected instance). Bind values are application data; they
+go to the app in your browser and no further.
 
 ## The test connection (`/api/test/*`)
 

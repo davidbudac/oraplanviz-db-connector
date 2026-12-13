@@ -30,6 +30,7 @@ class TestBuildMetadataBlock:
         # Substitution literals became binds.
         assert ":arg1" in block
         assert ":arg2" in block
+        assert ":arg4" in block
         assert ":bundle := l_buffer;" in block
 
         # The CLOB must not be freed before the client reads the OUT locator.
@@ -37,15 +38,17 @@ class TestBuildMetadataBlock:
 
         # Bundle skeleton still present (contract markers).
         assert '"format":"ora-plan-metadata"' in block
-        assert '"version":2' in block
+        assert '"version":4' in block
 
     def test_substitution_literals_fully_replaced(self):
         template = load_template()
         block = build_metadata_block(template)
-        # Every '&arg1'/'&arg2' occurrence in the template's block became a
-        # bind; nothing referencing the SQL*Plus arg plumbing survives.
-        assert block.count(":arg1") == template.count("'&arg1'")
-        assert block.count(":arg2") == template.count("'&arg2'")
+        # Every '&arg1'/'&arg2'/'&arg4' occurrence in the template's block
+        # became a bind; nothing referencing the SQL*Plus arg plumbing survives.
+        raw = template[template.index("\nDECLARE\n") :]
+        assert block.count(":arg1") == raw.count("'&arg1'")
+        assert block.count(":arg2") == raw.count("'&arg2'")
+        assert block.count(":arg4") == raw.count("'&arg4'")
         assert "arg3" not in block
 
     def test_missing_markers_raise(self):
