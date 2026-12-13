@@ -160,7 +160,7 @@ def test_metadata_bundle(agent, seeded_sql_id):
     assert status == 200, payload
     bundle = payload["bundle"]
     assert bundle["format"] == "ora-plan-metadata"
-    assert bundle["version"] == 2
+    assert bundle["version"] == 4
     assert bundle["plan_ref"]["sql_id"] == seeded_sql_id["sqlId"]
     assert isinstance(bundle["objects"], dict)
     assert isinstance(bundle["coverage_warnings"], list)

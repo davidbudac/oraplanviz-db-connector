@@ -306,6 +306,7 @@ class Db(BaseDb):
                     block,
                     arg1=sql_id,
                     arg2=None if plan_hash is None else str(plan_hash),
+                    arg4=None,  # bind values included, the script's default
                     bundle=bundle_var,
                 )
                 value = bundle_var.getvalue()

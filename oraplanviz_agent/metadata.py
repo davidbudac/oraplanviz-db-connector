@@ -9,16 +9,18 @@ ora_explain_plan_viz/scripts/gather_plan_metadata.sql).
 At runtime this module extracts the script's anonymous PL/SQL block and
 adapts it from SQL*Plus to python-oracledb:
 
-  - the SQL*Plus substitution literals '&arg1' / '&arg2' become real bind
-    variables :arg1 / :arg2 (the block compares/assigns them as strings, so
-    a plain VARCHAR2 bind is a drop-in replacement);
+  - the SQL*Plus substitution literals '&arg1' / '&arg2' / '&arg4' become
+    real bind variables :arg1 / :arg2 / :arg4 (the block compares/assigns
+    them as strings, so a plain VARCHAR2 bind is a drop-in replacement);
   - the final emit section (which chunks the CLOB buffer through
     DBMS_OUTPUT.PUT_LINE for spool capture) is replaced with a single
     `:bundle := l_buffer;` OUT-bind assignment, so the driver reads the
     bundle JSON directly from the CLOB with no line-chunking round trip.
 
 The resulting block produces byte-identical bundle JSON to the SQL*Plus
-script (format "ora-plan-metadata", version 2).
+script (format "ora-plan-metadata", version 4). For a SQL_ID that includes
+the statement's AWR history (`sql_history`) and child cursors (`cursors`),
+which the visualizer shows in its Diagnostics tab.
 """
 
 from __future__ import annotations
@@ -44,7 +46,8 @@ def build_metadata_block(template: str) -> str:
     """Turn the SQL*Plus gather script into a bindable anonymous PL/SQL block.
 
     Binds: :arg1 (sql_id, or the literal 'LIST'), :arg2 (plan_hash_value or
-    object list; NULL allowed), :bundle (OUT CLOB receiving the JSON).
+    object list; NULL allowed), :arg4 ('NOBINDS' leaves bind values out of
+    the bundle; NULL includes them), :bundle (OUT CLOB receiving the JSON).
     """
     # The block spans from the only column-0 DECLARE to the column-0 "END;"
     # that is immediately followed by the SQL*Plus "/" terminator. Inner END;
@@ -59,7 +62,8 @@ def build_metadata_block(template: str) -> str:
         ) from exc
     block = template[start:end]
 
-    block = block.replace("'&arg1'", ":arg1").replace("'&arg2'", ":arg2")
+    for arg in ("arg1", "arg2", "arg4"):
+        block = block.replace(f"'&{arg}'", f":{arg}")
 
     lines = block.split("\n")
     emit_idx = _line_index(lines, "-- Emit")
