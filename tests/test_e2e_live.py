@@ -125,6 +125,23 @@ def test_recent_sql_cursor(agent, seeded_sql_id):
     assert payload["items"], "expected at least one recent SQL"
 
 
+def test_recent_sql_lists_one_row_per_statement_with_a_plan(agent, seeded_sql_id):
+    """No PL/SQL blocks (nothing to draw) and, for SQL Monitor, no PX server
+    rows: each parallel execution used to show up once per PX server, with
+    blank SQL text and a duplicate (sqlId, sqlExecId) key."""
+    base_url, _db = agent
+    for source in ("cursor", "monitor"):
+        status, payload = _request(f"{base_url}/api/sql/recent?source={source}")
+        assert status == 200, payload
+        items = payload["items"]
+        assert all(item["planHashValue"] for item in items), source
+        extra = "childNumber" if source == "cursor" else "sqlExecId"
+        keys = [(item["sqlId"], item[extra]) for item in items]
+        assert len(keys) == len(set(keys)), f"duplicate rows in {source} list"
+        if source == "monitor":
+            assert all(item["sqlText"] for item in items)
+
+
 def test_plan_cursor(agent, seeded_sql_id):
     base_url, _db = agent
     status, payload = _request(
@@ -173,31 +190,48 @@ def test_metadata_bundle(agent, seeded_sql_id):
 
 def test_metadata_on_user_table(agent):
     """Seed a query against a real heap table so the bundle carries a TABLE
-    object with column stats, then gather metadata for it."""
+    object with column stats, then gather metadata for it. Uses a table the
+    schema already owns, or creates (and drops) a scratch one."""
     import oracledb
 
     tag = f"oraplanviz-e2e-tbl-{uuid.uuid4().hex[:12]}"
     base_url, _db = agent
+    created = None
     with oracledb.connect(user=USER, password=PASSWORD, dsn=DSN) as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT table_name FROM user_tables FETCH FIRST 1 ROWS ONLY")
-        row = cursor.fetchone()
-        if not row:
-            pytest.skip("connected schema owns no tables")
-        table = row[0]
-        # FULL hint: a plain COUNT(*) can be answered by an index fast full
-        # scan, leaving only an INDEX object in the plan.
-        cursor.execute(f'SELECT /*+ FULL(t) */ /* {tag} */ COUNT(*) FROM "{table}" t')
-        cursor.fetchall()
-        cursor.execute(
-            "SELECT sql_id FROM v$sql "
-            "WHERE sql_text LIKE :pat AND sql_text NOT LIKE '%v$sql%'",
-            pat=f"%{tag}%",
-        )
-        sql_row = cursor.fetchone()
-    assert sql_row, f"Seeded table query not found in v$sql (tag {tag})"
+        try:
+            cursor.execute("SELECT table_name FROM user_tables FETCH FIRST 1 ROWS ONLY")
+            row = cursor.fetchone()
+            if row:
+                table = row[0]
+            else:
+                table = created = f"OPV_E2E_{uuid.uuid4().hex[:8].upper()}"
+                try:
+                    cursor.execute(f"CREATE TABLE {table} (id NUMBER PRIMARY KEY, pad VARCHAR2(30))")
+                except oracledb.DatabaseError as exc:
+                    created = None
+                    pytest.skip(f"schema owns no tables and cannot create one: {exc}")
+                cursor.execute(
+                    f"INSERT INTO {table} SELECT LEVEL, 'x' FROM dual CONNECT BY LEVEL <= 100"
+                )
+                conn.commit()
+                cursor.callproc("DBMS_STATS.GATHER_TABLE_STATS", [USER.upper(), table])
+            # FULL hint: a plain COUNT(*) can be answered by an index fast full
+            # scan, leaving only an INDEX object in the plan.
+            cursor.execute(f'SELECT /*+ FULL(t) */ /* {tag} */ COUNT(*) FROM "{table}" t')
+            cursor.fetchall()
+            cursor.execute(
+                "SELECT sql_id FROM v$sql "
+                "WHERE sql_text LIKE :pat AND sql_text NOT LIKE '%v$sql%'",
+                pat=f"%{tag}%",
+            )
+            sql_row = cursor.fetchone()
+            assert sql_row, f"Seeded table query not found in v$sql (tag {tag})"
 
-    status, payload = _request(f"{base_url}/api/metadata?sqlId={sql_row[0]}")
+            status, payload = _request(f"{base_url}/api/metadata?sqlId={sql_row[0]}")
+        finally:
+            if created:
+                cursor.execute(f"DROP TABLE {created} PURGE")
     assert status == 200, payload
     bundle = payload["bundle"]
     tables = {
@@ -294,8 +328,11 @@ def test_test_explain_with_bind_variables(test_connection):
         f"{base_url}/api/test/explain",
         method="POST",
         body={
-            "sql": "SELECT /*+ FULL(t) */ COUNT(*) FROM all_objects t "
-            "WHERE owner = :owner_name"
+            # DUAL, not a dictionary view: explaining ALL_OBJECTS needs
+            # privileges on its SYS base tables (ORA-01039) that a scratch
+            # schema does not have.
+            "sql": "SELECT /*+ FULL(t) */ COUNT(*) FROM dual t "
+            "WHERE dummy = :d"
         },
     )
     assert status == 200, payload

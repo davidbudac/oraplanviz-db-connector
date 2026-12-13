@@ -166,6 +166,10 @@ def test_test_connection_is_a_separate_session_from_the_source(fake_driver):
     assert len(fake_driver.connections) == 2
     assert source._connection is not scratch._connection
     assert not hasattr(source, "exec_script")
+    # Tagged apart: the recent lists hide the source session's own queries
+    # but keep what the user ran on the test connection.
+    assert source._connection.module == db_module.AGENT_MODULE
+    assert scratch._connection.module == db_module.TEST_MODULE
 
 
 def test_exec_without_a_connection_is_409():

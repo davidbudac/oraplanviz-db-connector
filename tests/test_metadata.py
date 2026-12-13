@@ -38,6 +38,9 @@ class TestBuildMetadataBlock:
 
         # Bundle skeleton still present (contract markers).
         assert '"format":"ora-plan-metadata"' in block
+        # Bundle version of the vendored upstream script (v3 added column
+        # histograms, v4 the statement's AWR history and child cursors). Bump
+        # with each re-vendor.
         assert '"version":4' in block
 
     def test_substitution_literals_fully_replaced(self):

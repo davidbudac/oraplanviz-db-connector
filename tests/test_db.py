@@ -20,6 +20,8 @@ class FakeCursor:
     def execute(self, sql, **binds):
         self.executed.append((sql, binds))
         normalized = " ".join(sql.split())
+        if "dba_objects" in sql and getattr(self.connection, "fail_dba_objects", False):
+            raise Exception("ORA-00942: table or view does not exist")
 
         if "v$sql_monitor" not in sql.lower() and "v$sql" in sql.lower():
             self.description = [
@@ -85,9 +87,12 @@ class FakeConnection:
         self.password = password
         self.dsn = dsn
         self.version = "19.27.0.0.0"
+        self.cursors = []
 
     def cursor(self):
-        return FakeCursor(self)
+        cursor = FakeCursor(self)
+        self.cursors.append(cursor)
+        return cursor
 
     def close(self):
         pass
@@ -174,6 +179,45 @@ def test_recent_sql_monitor_maps_camelcase():
             "lastActive": "2026-07-17T00:00:00",
         }
     ]
+
+
+@pytest.mark.parametrize("source", ["cursor", "monitor"])
+def test_recent_sql_leaves_out_the_connectors_own_and_planless_statements(source):
+    db = Db()
+    db.connect("host:1521/pdb1", "planviz", "secret")
+    db.recent_sql(source)
+    # The connection is tagged, and the list query filters on that tag.
+    assert db._connection.module == db_module.AGENT_MODULE
+    (sql, binds) = db._connection.cursors[-1].executed[-1]
+    assert binds == {"own_modules": "oraplanviz-agent%"}
+    assert db_module.AGENT_MODULE.startswith("oraplanviz-agent")
+    assert db_module.TEST_MODULE.startswith("oraplanviz-agent")
+    assert "module NOT LIKE :own_modules" in sql
+    plan_column = "plan_hash_value" if source == "cursor" else "sql_plan_hash_value"
+    assert f"{plan_column} <> 0" in sql
+    if source == "monitor":
+        # PX servers have rows of their own; only the coordinator's counts.
+        assert "px_qcsid IS NULL" in sql
+    else:
+        # SQL that Oracle's own packages run (DBMS_XPLAN, DBMS_STATS) is left out.
+        assert "oracle_maintained = 'Y'" in sql
+
+
+def test_recent_cursor_sql_falls_back_without_dba_objects():
+    db = Db()
+    db.connect("host:1521/pdb1", "planviz", "secret")
+    db._connection.fail_dba_objects = True
+
+    assert db.recent_sql("cursor")[0]["sqlId"] == "abc123sqlid"
+    assert db.recent_sql("cursor")[0]["sqlId"] == "abc123sqlid"
+    executed = [sql for c in db._connection.cursors for (sql, _binds) in c.executed]
+    # One failed attempt, then the plain query -- and only the plain one after.
+    assert ["dba_objects" in sql for sql in executed] == [True, False, False]
+
+    # A new connection may have the privilege: try the filter again.
+    db.connect("host:1521/pdb1", "planviz", "secret")
+    db.recent_sql("cursor")
+    assert "dba_objects" in db._connection.cursors[-1].executed[-1][0]
 
 
 def test_recent_sql_invalid_source():

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import logging
 import secrets
 import sys
 
@@ -35,8 +36,32 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--token", default=None, help="Bearer token clients must supply. Generated if omitted.")
     parser.add_argument("--dsn", default=None, help="Oracle DSN to connect to on startup (e.g. host:port/service).")
     parser.add_argument("--user", default=None, help="Oracle username to connect with on startup.")
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Also log every HTTP request (the test-connection statement log is always on).",
+    )
     parser.add_argument("--version", action="version", version=f"oraplanviz-agent {__version__}")
     return parser
+
+
+def _configure_logging(verbose: bool) -> None:
+    """Send the agent's log to stderr.
+
+    The test connection's statement log and session open/close lines (INFO on
+    `oraplanviz_agent.db`) are the audit trail the banner promises, so they are
+    always shown; per-request access lines only with --verbose.
+    """
+    package_logger = logging.getLogger("oraplanviz_agent")
+    if not any(getattr(h, "_oraplanviz_console", False) for h in package_logger.handlers):
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s  %(message)s", "%H:%M:%S"))
+        handler._oraplanviz_console = True
+        package_logger.addHandler(handler)
+    package_logger.setLevel(logging.INFO)
+    package_logger.propagate = False
+    logging.getLogger("oraplanviz_agent.server").setLevel(logging.INFO if verbose else logging.WARNING)
 
 
 def _print_banner(host: str, port: int, token: str, allowed_origins) -> None:
@@ -57,11 +82,15 @@ def _print_banner(host: str, port: int, token: str, allowed_origins) -> None:
     print(" Scripts sent to /api/test/* run on a SEPARATE test connection you")
     print(" open yourself; every statement they run is logged to this console.")
     print("=" * 72)
+    # stdout is block-buffered when it is not a terminal (nohup, `| tee`,
+    # Docker, systemd): without this the token never shows up in the log.
+    sys.stdout.flush()
 
 
 def main(argv=None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
+    _configure_logging(args.verbose)
 
     allowed_origins = args.allowed_origins if args.allowed_origins else list(DEFAULT_ALLOWED_ORIGINS)
     token = args.token if args.token else secrets.token_urlsafe(24)
