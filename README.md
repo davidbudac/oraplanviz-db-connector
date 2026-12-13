@@ -68,7 +68,7 @@ connector to your database.
 
    ```text
    ========================================================================
-    oraplanviz-agent v0.2.0
+    oraplanviz-agent v0.2.1
    ========================================================================
     Listening on:      http://127.0.0.1:8521
     Bearer token:      kQ3v0m2Zr8bYx1d9WnT5uLfH7sJcPq4A
